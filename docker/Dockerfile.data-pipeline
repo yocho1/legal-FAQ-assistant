@@ -1,0 +1,74 @@
+# Multi-stage Dockerfile for secure data pipeline
+# Optimized for encryption, validation, and preprocessing
+
+# Stage 1: Builder
+FROM python:3.11-slim as builder
+
+WORKDIR /build
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    libssl-dev \
+    libffi-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create virtual environment
+RUN python -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copy and install requirements
+COPY requirements.txt .
+RUN pip install --no-cache-dir --upgrade pip && \
+    pip install --no-cache-dir -r requirements.txt
+
+# Stage 2: Runtime
+FROM python:3.11-slim
+
+LABEL maintainer="Legal AI Security Team"
+LABEL version="1.0.0"
+LABEL description="Secure data pipeline for enterprise legal FAQ assistant"
+
+# Security: Create non-root user
+RUN groupadd -r legaldatapipe && useradd -r -g legaldatapipe legaldatapipe
+
+# Set working directory
+WORKDIR /app
+
+# Copy virtual environment from builder
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copy application code
+COPY src/ ./src/
+COPY tests/ ./tests/
+COPY .env.example .
+COPY pyproject.toml .
+COPY README.md .
+
+# Security: Set permissions
+RUN chown -R legaldatapipe:legaldatapipe /app
+
+# Install runtime dependencies only
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD python -c "from src.data_pipeline import SecureDataLoader; print('Health OK')" || exit 1
+
+# Security: Drop capabilities and use read-only root filesystem where possible
+RUN chmod -R 555 /app/src && chmod 755 /app
+
+# Switch to non-root user
+USER legaldatapipe
+
+# Default entrypoint
+ENTRYPOINT ["python", "-m"]
+CMD ["src.data_pipeline.secure_data_loader"]
+
+# Metadata for security scanning
+LABEL "security.encryption"="AES-256-GCM"
+LABEL "security.compliance"="SOC2,GDPR"

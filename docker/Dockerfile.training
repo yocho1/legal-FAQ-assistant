@@ -1,0 +1,83 @@
+# Multi-stage Dockerfile for LoRA fine-tuning
+# GPU-optimized for training on NVIDIA CUDA
+
+# Stage 1: Builder
+FROM nvidia/cuda:12.1.1-runtime-ubuntu22.04 as builder
+
+WORKDIR /build
+
+# Install build dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    build-essential \
+    python3-dev \
+    python3-pip \
+    git \
+    && rm -rf /var/lib/apt/lists/*
+
+# Upgrade pip
+RUN pip3 install --upgrade pip setuptools wheel
+
+# Create virtual environment
+RUN python3 -m venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copy requirements
+COPY requirements.txt .
+
+# Install dependencies
+RUN pip install --no-cache-dir -r requirements.txt
+
+# Stage 2: Runtime
+FROM nvidia/cuda:12.1.1-runtime-ubuntu22.04
+
+LABEL maintainer="Legal AI Security Team"
+LABEL version="2.0.0"
+LABEL description="LoRA fine-tuning for legal domain model"
+
+# Create non-root user
+RUN groupadd -r legaltrainer && useradd -r -g legaltrainer legaltrainer
+
+WORKDIR /app
+
+# Copy virtual environment
+COPY --from=builder /opt/venv /opt/venv
+ENV PATH="/opt/venv/bin:$PATH"
+
+# Copy application code
+COPY src/ ./src/
+COPY tests/ ./tests/
+COPY .env.example .
+COPY pyproject.toml .
+
+# Set permissions
+RUN chown -R legaltrainer:legaltrainer /app
+
+# Install runtime dependencies
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    libssl3 \
+    && rm -rf /var/lib/apt/lists/*
+
+# Health check
+HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
+    CMD python -c "from src.training.lora_trainer import LoRATrainer; print('Health OK')" || exit 1
+
+# Switch to non-root user
+USER legaltrainer
+
+# Environment variables
+ENV NVIDIA_VISIBLE_DEVICES=all
+ENV NVIDIA_DRIVER_CAPABILITIES=compute,utility
+ENV CUDA_HOME=/usr/local/cuda
+ENV PATH=${CUDA_HOME}/bin:${PATH}
+ENV LD_LIBRARY_PATH=${CUDA_HOME}/lib64:${LD_LIBRARY_PATH}
+
+# Default command
+ENTRYPOINT ["python", "-m"]
+CMD ["src.training.lora_trainer"]
+
+# Metadata
+LABEL "ml.framework"="transformers"
+LABEL "ml.optimization"="unsloth"
+LABEL "ml.task"="fine-tuning"
+LABEL "security.encryption"="AES-256-GCM"

@@ -1,0 +1,336 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: legal-faq
+  labels:
+    name: legal-faq
+    security: enterprise
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: api-config
+  namespace: legal-faq
+data:
+  MODEL_PATH: ./checkpoints/legal-v1.0
+  LOG_LEVEL: INFO
+  MAX_BATCH_SIZE: '10'
+  MAX_QUERY_LENGTH: '500'
+  CORS_ORIGINS: '*'
+  RATE_LIMIT_ENABLED: 'true'
+  CACHE_TTL_SECONDS: '3600'
+  JWT_EXPIRY_HOURS: '24'
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: api-secrets
+  namespace: legal-faq
+type: Opaque
+stringData:
+  JWT_SECRET: '$(openssl rand -base64 32)'
+  ENCRYPTION_KEY: '$(openssl rand -base64 32)'
+  SENTRY_DSN: ''
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: model-storage
+  namespace: legal-faq
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: fast-ssd
+  resources:
+    requests:
+      storage: 50Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: cache-storage
+  namespace: legal-faq
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: standard
+  resources:
+    requests:
+      storage: 10Gi
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: legal-faq-api
+  namespace: legal-faq
+  labels:
+    app: legal-faq-api
+    version: v1
+spec:
+  replicas: 3
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      app: legal-faq-api
+  template:
+    metadata:
+      labels:
+        app: legal-faq-api
+        version: v1
+      annotations:
+        prometheus.io/scrape: 'true'
+        prometheus.io/port: '8000'
+        prometheus.io/path: '/metrics'
+    spec:
+      serviceAccountName: legal-faq-api
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: api
+          image: legal-faq-api:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - name: http
+              containerPort: 8000
+              protocol: TCP
+            - name: metrics
+              containerPort: 8000
+              protocol: TCP
+
+          envFrom:
+            - configMapRef:
+                name: api-config
+            - secretRef:
+                name: api-secrets
+
+          resources:
+            requests:
+              memory: '4Gi'
+              cpu: '2'
+              ephemeral-storage: '5Gi'
+            limits:
+              memory: '8Gi'
+              cpu: '4'
+              ephemeral-storage: '10Gi'
+
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 30
+            periodSeconds: 10
+            timeoutSeconds: 5
+            failureThreshold: 3
+
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 2
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+                - NET_RAW
+
+          volumeMounts:
+            - name: model-storage
+              mountPath: /app/checkpoints
+              readOnly: true
+            - name: cache-storage
+              mountPath: /tmp
+            - name: logs
+              mountPath: /app/logs
+
+      volumes:
+        - name: model-storage
+          persistentVolumeClaim:
+            claimName: model-storage
+            readOnly: true
+        - name: cache-storage
+          persistentVolumeClaim:
+            claimName: cache-storage
+        - name: logs
+          emptyDir: {}
+
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchExpressions:
+                    - key: app
+                      operator: In
+                      values:
+                        - legal-faq-api
+                topologyKey: kubernetes.io/hostname
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: legal-faq-api-service
+  namespace: legal-faq
+  labels:
+    app: legal-faq-api
+spec:
+  type: LoadBalancer
+  selector:
+    app: legal-faq-api
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8000
+      protocol: TCP
+  sessionAffinity: ClientIP
+  sessionAffinityConfig:
+    clientIP:
+      timeoutSeconds: 10800
+
+---
+apiVersion: autoscaling/v2
+kind: HorizontalPodAutoscaler
+metadata:
+  name: legal-faq-api-hpa
+  namespace: legal-faq
+spec:
+  scaleTargetRef:
+    apiVersion: apps/v1
+    kind: Deployment
+    name: legal-faq-api
+  minReplicas: 1
+  maxReplicas: 10
+  metrics:
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+    - type: Resource
+      resource:
+        name: memory
+        target:
+          type: Utilization
+          averageUtilization: 80
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+      policies:
+        - type: Percent
+          value: 50
+          periodSeconds: 30
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 10
+          periodSeconds: 60
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: legal-faq-api
+  namespace: legal-faq
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: legal-faq-api
+  namespace: legal-faq
+rules:
+  - apiGroups: ['']
+    resources: ['pods', 'pods/log']
+    verbs: ['get', 'list']
+  - apiGroups: ['']
+    resources: ['configmaps']
+    verbs: ['get']
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: legal-faq-api
+  namespace: legal-faq
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: legal-faq-api
+subjects:
+  - kind: ServiceAccount
+    name: legal-faq-api
+    namespace: legal-faq
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: legal-faq-api
+  namespace: legal-faq
+  labels:
+    app: legal-faq-api
+spec:
+  selector:
+    matchLabels:
+      app: legal-faq-api
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: legal-faq-api-alerts
+  namespace: legal-faq
+  labels:
+    app: legal-faq-api
+spec:
+  groups:
+    - name: legal-faq-api.rules
+      rules:
+        - alert: LegalFaqHighLatencyP95
+          expr: |
+            histogram_quantile(0.95, sum by (le) (rate(legalfaq_request_latency_seconds_bucket[5m]))) > 1
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: 'Legal FAQ API latency p95 > 1s'
+            description: 'p95 over 5m exceeded 1s. Investigate model load or upstream dependencies.'
+
+        - alert: LegalFaqHighErrorRate
+          expr: |
+            sum(rate(legalfaq_requests_total{status=~"5.."}[5m]))
+              /
+            sum(rate(legalfaq_requests_total[5m])) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+          annotations:
+            summary: 'Legal FAQ API 5xx rate >5%'
+            description: '5xx responses exceed 5% over 5m. Check app logs and model health.'

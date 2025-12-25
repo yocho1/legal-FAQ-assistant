@@ -1,0 +1,231 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: legal-faq
+  labels:
+    name: legal-faq
+    environment: production
+    security: high
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: legal-faq-config
+  namespace: legal-faq
+data:
+  MODEL_NAME: 'meta-llama/Meta-Llama-3.1-8B-Instruct'
+  LORA_RANK: '16'
+  LORA_ALPHA: '32'
+  NUM_EPOCHS: '3'
+  BATCH_SIZE: '8'
+  LEARNING_RATE: '0.0001'
+  LOG_LEVEL: 'INFO'
+  USE_4BIT: 'true'
+  USE_GRADIENT_CHECKPOINTING: 'true'
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: legal-faq-secrets
+  namespace: legal-faq
+type: Opaque
+stringData:
+  ENCRYPTION_KEY: 'CHANGE_ME_IN_PRODUCTION'
+  HUGGING_FACE_TOKEN: 'CHANGE_ME_IN_PRODUCTION'
+  MLFLOW_TRACKING_URI: 'http://mlflow:5000'
+
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: legal-faq-training-job
+  namespace: legal-faq
+  labels:
+    app: legal-faq
+    component: training
+spec:
+  backoffLimit: 3
+  ttlSecondsAfterFinished: 86400 # Keep job 1 day after completion
+  template:
+    metadata:
+      labels:
+        app: legal-faq
+        component: training
+    spec:
+      serviceAccountName: legal-faq-trainer
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        fsGroup: 1000
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: trainer
+          image: legal-faq-training:latest
+          imagePullPolicy: IfNotPresent
+
+          # Resource requests and limits
+          resources:
+            requests:
+              nvidia.com/gpu: 1
+              memory: '32Gi'
+              cpu: '8'
+            limits:
+              nvidia.com/gpu: 1
+              memory: '40Gi'
+              cpu: '16'
+
+          # Environment variables
+          envFrom:
+            - configMapRef:
+                name: legal-faq-config
+            - secretRef:
+                name: legal-faq-secrets
+
+          # Volume mounts
+          volumeMounts:
+            - name: training-data
+              mountPath: /data
+              readOnly: true
+            - name: checkpoints
+              mountPath: /checkpoints
+            - name: logs
+              mountPath: /logs
+            - name: tmp
+              mountPath: /tmp
+
+          # Security context
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: false
+            capabilities:
+              drop:
+                - ALL
+
+          # Lifecycle
+          lifecycle:
+            preStop:
+              exec:
+                command: ['/bin/sh', '-c', 'sleep 30']
+
+      # Volumes
+      volumes:
+        - name: training-data
+          persistentVolumeClaim:
+            claimName: legal-faq-data-pvc
+        - name: checkpoints
+          persistentVolumeClaim:
+            claimName: legal-faq-checkpoints-pvc
+        - name: logs
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+
+      # Pod-level settings
+      restartPolicy: OnFailure
+      nodeSelector:
+        accelerator: nvidia-gpu
+        gpu-memory: '24gb'
+
+      # Affinity rules
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms:
+              - matchExpressions:
+                  - key: kubernetes.io/arch
+                    operator: In
+                    values:
+                      - amd64
+                  - key: nvidia.com/gpu
+                    operator: Exists
+
+      # Tolerations for GPU nodes
+      tolerations:
+        - key: nvidia.com/gpu
+          operator: Equal
+          value: 'true'
+          effect: NoSchedule
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: legal-faq-data-pvc
+  namespace: legal-faq
+spec:
+  accessModes:
+    - ReadOnlyMany
+  storageClassName: fast-ssd
+  resources:
+    requests:
+      storage: 100Gi
+
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: legal-faq-checkpoints-pvc
+  namespace: legal-faq
+spec:
+  accessModes:
+    - ReadWriteOnce
+  storageClassName: fast-ssd
+  resources:
+    requests:
+      storage: 200Gi
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: legal-faq-trainer
+  namespace: legal-faq
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: legal-faq-trainer
+  namespace: legal-faq
+rules:
+  - apiGroups: ['']
+    resources: ['pods', 'pods/log']
+    verbs: ['get', 'list', 'watch']
+  - apiGroups: ['batch']
+    resources: ['jobs']
+    verbs: ['get', 'list', 'watch']
+
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: legal-faq-trainer
+  namespace: legal-faq
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: legal-faq-trainer
+subjects:
+  - kind: ServiceAccount
+    name: legal-faq-trainer
+    namespace: legal-faq
+
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: legal-faq-training
+  namespace: legal-faq
+spec:
+  selector:
+    matchLabels:
+      app: legal-faq
+      component: training
+  endpoints:
+    - port: metrics
+      interval: 30s
+      path: /metrics

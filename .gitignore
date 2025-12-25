@@ -1,0 +1,32 @@
+# Python
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.log
+*.coverage
+.htmlcov/
+.pytest_cache/
+
+# Environments
+.venv/
+venv/
+.env
+.env.local
+
+# Jupyter
+.ipynb_checkpoints/
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Tooling
+.mypy_cache/
+.pyre/
+.pytype/
+
+# Build
+build/
+dist/
+*.egg-info/
